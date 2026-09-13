@@ -1,5 +1,7 @@
-streamlit>=1.37
-pandas>=2.0
-plotly>=5.20
-numpy>=1.26
-google-genai>=1.0
+# Dashboard and data analysis
+streamlit
+pandas
+plotly
+
+# Gemini AI Coach
+google-genai
