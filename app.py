@@ -1,476 +1,1566 @@
-"""
-Job Search BI + AI Dashboard
-------------------------------
-Layer 1 (BI): deterministic KPIs, charts, and rule-based effectiveness tables
-built from a cleaned personal job-application dataset.
-
-Layer 2 (AI): a Gemini-powered natural-language layer on top of Layer 1's
-already-computed statistics — an "AI Strategy Summary" and a multi-turn,
-boxed chat window "Ask AI about your data" with real conversation memory.
-
-Layout note: st.chat_input always renders pinned to the bottom of the
-viewport (Streamlit's built-in behavior). To avoid other content sitting
-awkwardly between the chat box and the input, the AI Layer is the LAST
-section on the main page, and "View filtered data" now lives in the
-sidebar as a button that opens a modal (st.dialog) instead of an inline
-expander at the bottom of the page.
-
-Design system: light background throughout (for readability in interviews);
-UI chrome (buttons, tags, sidebar accents) is neutral black/white/gray;
-color is reserved for the charts only. Token-based, shadcn/ui-inspired
-semantic pairs — see the DESIGN TOKENS block below for the single source
-of truth.
-
-Run locally:
-    pip install -r requirements.txt
-    streamlit run app.py
-
-Set your Gemini API key locally in .streamlit/secrets.toml (NOT committed to
-git — see .gitignore). The file should contain ONLY this one line:
-    GEMINI_API_KEY = "your-key-here"
-
-On Streamlit Community Cloud, set the same key under
-App settings -> Secrets in the web dashboard.
-"""
-
 import time
+from pathlib import Path
+
 import pandas as pd
-import numpy as np
-import streamlit as st
 import plotly.express as px
+import streamlit as st
 
-st.set_page_config(page_title="Job Search BI Dashboard", layout="wide", page_icon="📊")
 
-DATA_PATH = "job_applications_clean.csv"
+st.set_page_config(
+    page_title="Job Search Intelligence",
+    page_icon="◈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-# If Gemini gives a 404 "model not found" error in the future, just change
-# this one line to whatever model name the error message suggests.
+DATA_PATH = Path("job_applications_clean.csv")
+WORKSPACE_PATH = Path("job_applications_workspace.csv")
 MODEL_NAME = "gemini-3.6-flash"
 
-# =====================================================================
-# DESIGN TOKENS — single source of truth (shadcn/ui-style semantic pairs)
-# =====================================================================
 TOKENS = {
-    "background": "#FFFFFF",
-    "foreground": "#1F2937",
-    "card": "#FFFFFF",
-    "card-foreground": "#1F2937",
-    "muted": "#F4F4F5",
-    "muted-foreground": "#71717A",
-    "primary": "#18181B",
-    "primary-foreground": "#FFFFFF",
-    "secondary": "#F4F4F5",
-    "secondary-foreground": "#18181B",
-    "accent": "#E4E4E7",
-    "accent-foreground": "#18181B",
-    "destructive": "#EF4444",
-    "border": "#E4E4E7",
-    "input": "#E4E4E7",
-    "ring": "#A1A1AA",
-    "sidebar": "#FAFAFA",
-    "sidebar-foreground": "#1F2937",
-    "sidebar-border": "#E4E4E7",
-    "sidebar-accent": "#E4E4E7",
-    "chart-1": "#F4A785", "chart-2": "#93C5FD", "chart-3": "#86EFAC", "chart-4": "#FCA5A5",
-    "chart-5": "#C4B5FD", "chart-6": "#FBBF24", "chart-7": "#67E8F9", "chart-8": "#F9A8D4",
-    "radius": "12px", "radius-sm": "8px", "radius-lg": "16px", "radius-xl": "20px",
-    "space-1": "4px", "space-2": "8px", "space-3": "12px", "space-4": "16px", "space-6": "24px",
+    "background": "#F8F8F6",
+    "surface": "#FFFFFF",
+    "foreground": "#18181B",
+    "muted": "#F1F1EF",
+    "muted_foreground": "#707070",
+    "border": "#E5E5E2",
+    "primary": "#1F4D45",
+    "primary_foreground": "#FFFFFF",
+    "pending": "#8BBBEF",
+    "interview": "#6E78D8",
+    "offer": "#7DDEA1",
+    "rejected": "#F0A0A0",
+    "no_response": "#D7D7D7",
+    "purple": "#B7A5E8",
+    "orange": "#F3A275",
 }
-
-PALETTE = [TOKENS[f"chart-{i}"] for i in range(1, 9)]
-STATUS_COLOR_MAP = {
-    "Pending": TOKENS["chart-2"],
-    "Rejected (No Interview)": TOKENS["border"],
-    "Rejected after Interview": TOKENS["chart-4"],
-    "Offer": TOKENS["chart-3"],
-    "Unknown/No Response": TOKENS["chart-5"],
-}
-px.defaults.color_discrete_sequence = PALETTE
 
 FONT_STACK = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif"
+
+STATUS_OPTIONS = [
+    "Pending",
+    "Reached Interview",
+    "Interview",
+    "Offer",
+    "Rejected (No Interview)",
+    "Rejected after Interview",
+    "Unknown/No Response",
+]
+
+STATUS_COLOR_MAP = {
+    "Pending": TOKENS["pending"],
+    "Reached Interview": TOKENS["interview"],
+    "Interview": TOKENS["interview"],
+    "Offer": TOKENS["offer"],
+    "Rejected (No Interview)": TOKENS["no_response"],
+    "Rejected after Interview": TOKENS["rejected"],
+    "Unknown/No Response": "#C4B5FD",
+}
+
+WORKSPACE_DEFAULTS = {
+    "priority": "Medium",
+    "next_action": "",
+    "follow_up_date": pd.NaT,
+    "notes": "",
+    "cv_version": "",
+    "job_url": "",
+    "last_updated": pd.NaT,
+}
+
+CHART_LAYOUT = {
+    "paper_bgcolor": TOKENS["surface"],
+    "plot_bgcolor": TOKENS["surface"],
+    "font": {
+        "color": TOKENS["foreground"],
+        "family": FONT_STACK,
+    },
+    "margin": {
+        "l": 12,
+        "r": 12,
+        "t": 36,
+        "b": 12,
+    },
+}
+
 
 st.markdown(
     f"""
     <style>
-    :root {{
-        --background: {TOKENS['background']}; --foreground: {TOKENS['foreground']};
-        --card: {TOKENS['card']}; --card-foreground: {TOKENS['card-foreground']};
-        --muted: {TOKENS['muted']}; --muted-foreground: {TOKENS['muted-foreground']};
-        --primary: {TOKENS['primary']}; --primary-foreground: {TOKENS['primary-foreground']};
-        --secondary: {TOKENS['secondary']}; --secondary-foreground: {TOKENS['secondary-foreground']};
-        --accent: {TOKENS['accent']}; --accent-foreground: {TOKENS['accent-foreground']};
-        --destructive: {TOKENS['destructive']}; --border: {TOKENS['border']}; --input: {TOKENS['input']};
-        --ring: {TOKENS['ring']}; --sidebar: {TOKENS['sidebar']}; --sidebar-foreground: {TOKENS['sidebar-foreground']};
-        --sidebar-border: {TOKENS['sidebar-border']}; --sidebar-accent: {TOKENS['sidebar-accent']};
-        --radius: {TOKENS['radius']}; --radius-sm: {TOKENS['radius-sm']}; --radius-lg: {TOKENS['radius-lg']};
-    }}
-    html, body, [class*="css"] {{ font-family: {FONT_STACK}; }}
-    .stApp {{ background-color: var(--background); }}
-    [data-testid="stSidebar"] {{ background-color: var(--sidebar); border-right: 1px solid var(--sidebar-border); }}
-    div[data-testid="stMetric"] {{
-        background-color: var(--card); color: var(--card-foreground); border-radius: var(--radius);
-        padding: {TOKENS['space-4']} {TOKENS['space-3']}; border: 1px solid var(--border);
-        box-shadow: 0 1px 3px rgba(0,0,0,0.04);
-    }}
-    div[data-testid="stMetricValue"] {{ color: var(--card-foreground); font-weight: 700; }}
-    div[data-testid="stMetricLabel"] {{ color: var(--muted-foreground); }}
-    h1, h2, h3 {{ color: var(--foreground); font-weight: 700; }}
-    p, .stCaption, [data-testid="stCaptionContainer"] {{ color: var(--muted-foreground); }}
-    hr {{ border-color: var(--border) !important; }}
-    .stDataFrame {{ border: 1px solid var(--border); border-radius: var(--radius-sm); }}
-    span[data-baseweb="tag"] {{
-        background-color: var(--accent) !important; color: var(--accent-foreground) !important;
-        border-radius: 999px !important; border: none !important;
-    }}
-    div.stButton > button[kind="primary"] {{
-        background-color: var(--primary); color: var(--primary-foreground); border-radius: 999px;
-        border: none; padding: {TOKENS['space-2']} {TOKENS['space-6']}; font-weight: 600;
-    }}
-    div.stButton > button[kind="primary"]:hover {{ background-color: #000000; }}
-    div.stButton > button[kind="secondary"] {{
-        background-color: var(--secondary); color: var(--secondary-foreground);
-        border-radius: 999px; border: 1px solid var(--border);
-    }}
-    button:focus-visible, input:focus-visible, textarea:focus-visible {{
-        outline: 2px solid var(--ring) !important; outline-offset: 1px;
-    }}
-    [data-testid="stChatInput"] {{ border-radius: 999px; border: 1px solid var(--input); }}
-    div[data-testid="stSegmentedControl"] label {{ border-radius: 999px !important; }}
-    .chat-window [data-testid="stVerticalBlockBorderWrapper"] {{
-        background-color: var(--card); border-radius: var(--radius-lg); border-color: var(--border) !important;
-    }}
-    @media (max-width: 640px) {{
-        div[data-testid="stMetric"] {{ padding: {TOKENS['space-3']} {TOKENS['space-2']}; }}
-        .block-container {{ padding-left: {TOKENS['space-3']}; padding-right: {TOKENS['space-3']}; }}
-    }}
+        html, body, [class*="css"] {{
+            font-family: {FONT_STACK};
+        }}
+
+        .stApp {{
+            background: {TOKENS["background"]};
+            color: {TOKENS["foreground"]};
+        }}
+
+        .block-container {{
+            max-width: 1450px;
+            padding-top: 2.2rem;
+            padding-bottom: 4rem;
+        }}
+
+        [data-testid="stSidebar"] {{
+            background: #FBFBFA;
+            border-right: 1px solid {TOKENS["border"]};
+        }}
+
+        [data-testid="stSidebar"] h1 {{
+            font-size: 1.25rem;
+        }}
+
+        h1, h2, h3 {{
+            color: {TOKENS["foreground"]};
+            letter-spacing: -0.025em;
+        }}
+
+        div[data-testid="stMetric"] {{
+            background: {TOKENS["surface"]};
+            border: 1px solid {TOKENS["border"]};
+            border-radius: 14px;
+            padding: 18px 16px;
+            min-height: 126px;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+        }}
+
+        div[data-testid="stMetricLabel"] {{
+            color: {TOKENS["muted_foreground"]};
+            font-size: 0.82rem;
+            font-weight: 550;
+        }}
+
+        div[data-testid="stMetricValue"] {{
+            color: {TOKENS["foreground"]};
+            font-size: 1.85rem;
+            font-weight: 720;
+            letter-spacing: -0.04em;
+        }}
+
+        .hero-eyebrow {{
+            color: {TOKENS["primary"]};
+            font-size: 0.76rem;
+            font-weight: 750;
+            letter-spacing: 0.10em;
+            text-transform: uppercase;
+            margin-bottom: 0.35rem;
+        }}
+
+        .hero-title {{
+            color: {TOKENS["foreground"]};
+            font-size: 2.25rem;
+            font-weight: 760;
+            letter-spacing: -0.055em;
+            line-height: 1.12;
+            margin-bottom: 0.5rem;
+        }}
+
+        .hero-subtitle {{
+            color: {TOKENS["muted_foreground"]};
+            font-size: 1rem;
+            line-height: 1.55;
+            max-width: 720px;
+        }}
+
+        .meta-line {{
+            color: {TOKENS["muted_foreground"]};
+            font-size: 0.80rem;
+            text-align: right;
+            padding-top: 1.1rem;
+            line-height: 1.55;
+        }}
+
+        .section-label {{
+            color: {TOKENS["foreground"]};
+            font-size: 1.12rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            margin-bottom: 0.15rem;
+        }}
+
+        .section-caption {{
+            color: {TOKENS["muted_foreground"]};
+            font-size: 0.84rem;
+            margin-bottom: 0.9rem;
+        }}
+
+        .surface-card {{
+            background: {TOKENS["surface"]};
+            border: 1px solid {TOKENS["border"]};
+            border-radius: 14px;
+            padding: 18px;
+            min-height: 100%;
+        }}
+
+        .action-item {{
+            display: flex;
+            gap: 12px;
+            align-items: flex-start;
+            padding: 13px 0;
+            border-bottom: 1px solid {TOKENS["border"]};
+        }}
+
+        .action-item:last-child {{
+            border-bottom: 0;
+            padding-bottom: 0;
+        }}
+
+        .action-dot {{
+            width: 9px;
+            height: 9px;
+            min-width: 9px;
+            border-radius: 50%;
+            background: {TOKENS["primary"]};
+            margin-top: 5px;
+        }}
+
+        .action-title {{
+            color: {TOKENS["foreground"]};
+            font-size: 0.91rem;
+            font-weight: 650;
+            margin-bottom: 2px;
+        }}
+
+        .action-detail {{
+            color: {TOKENS["muted_foreground"]};
+            font-size: 0.80rem;
+            line-height: 1.4;
+        }}
+
+        .pipeline-row {{
+            display: grid;
+            grid-template-columns: 142px 1fr 70px;
+            align-items: center;
+            gap: 12px;
+            padding: 10px 0;
+        }}
+
+        .pipeline-name {{
+            color: {TOKENS["foreground"]};
+            font-size: 0.87rem;
+            font-weight: 600;
+        }}
+
+        .pipeline-track {{
+            width: 100%;
+            height: 9px;
+            background: {TOKENS["muted"]};
+            border-radius: 999px;
+            overflow: hidden;
+        }}
+
+        .pipeline-fill {{
+            height: 100%;
+            border-radius: 999px;
+        }}
+
+        .pipeline-value {{
+            color: {TOKENS["muted_foreground"]};
+            font-size: 0.79rem;
+            text-align: right;
+            white-space: nowrap;
+        }}
+
+        .insight-box {{
+            background: #F2F7F5;
+            border: 1px solid #DCEBE5;
+            border-radius: 12px;
+            padding: 14px 16px;
+            color: {TOKENS["foreground"]};
+            font-size: 0.88rem;
+            line-height: 1.5;
+            margin-top: 12px;
+        }}
+
+        .stTabs [data-baseweb="tab-list"] {{
+            gap: 8px;
+            border-bottom: 1px solid {TOKENS["border"]};
+        }}
+
+        .stTabs [data-baseweb="tab"] {{
+            color: {TOKENS["muted_foreground"]};
+            border-radius: 8px 8px 0 0;
+            font-weight: 600;
+            padding: 10px 14px;
+        }}
+
+        .stTabs [aria-selected="true"] {{
+            color: {TOKENS["foreground"]};
+            background: {TOKENS["surface"]};
+        }}
+
+        .stButton > button {{
+            border-radius: 999px;
+            font-weight: 650;
+            border: 1px solid {TOKENS["border"]};
+        }}
+
+        .stButton > button[kind="primary"] {{
+            background: {TOKENS["primary"]};
+            color: {TOKENS["primary_foreground"]};
+            border-color: {TOKENS["primary"]};
+        }}
+
+        .stButton > button[kind="primary"]:hover {{
+            background: #173B35;
+            border-color: #173B35;
+        }}
+
+        .stDataFrame {{
+            border: 1px solid {TOKENS["border"]};
+            border-radius: 12px;
+            overflow: hidden;
+        }}
+
+        span[data-baseweb="tag"] {{
+            background: #ECECEA !important;
+            color: {TOKENS["foreground"]} !important;
+            border-radius: 999px !important;
+        }}
+
+        [data-testid="stChatInput"] {{
+            border: 1px solid {TOKENS["border"]};
+            border-radius: 14px;
+        }}
+
+        @media (max-width: 800px) {{
+            .hero-title {{
+                font-size: 1.8rem;
+            }}
+
+            .meta-line {{
+                text-align: left;
+                padding-top: 0.8rem;
+            }}
+        }}
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 
+def pct(numerator, denominator):
+    if not denominator:
+        return 0.0
+    return round(100 * numerator / denominator, 1)
+
+
 @st.cache_data
-def load_data(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path, parse_dates=["apply_date"])
-    df["apply_month"] = df["apply_date"].dt.to_period("M").astype(str)
-    return df
+def load_data(path_string):
+    data = pd.read_csv(path_string, parse_dates=["apply_date"])
+
+    for column, default_value in WORKSPACE_DEFAULTS.items():
+        if column not in data.columns:
+            data[column] = default_value
+
+    text_workspace_columns = [
+        "priority",
+        "next_action",
+        "notes",
+        "cv_version",
+        "job_url",
+    ]
+
+    for column in text_workspace_columns:
+        data[column] = data[column].fillna("").astype(str)
+
+    data["priority"] = data["priority"].replace("", "Medium")
+
+    data["follow_up_date"] = pd.to_datetime(
+        data["follow_up_date"],
+        errors="coerce",
+    )
+
+    data["last_updated"] = pd.to_datetime(
+        data["last_updated"],
+        errors="coerce",
+    )
+
+    data["apply_month"] = data["apply_date"].dt.to_period("M").astype(str)
+
+    return data
+
+def load_workspace_data():
+    source_path = WORKSPACE_PATH if WORKSPACE_PATH.exists() else DATA_PATH
+    return load_data(str(source_path)).copy()
 
 
-def pct(n, d):
-    return round(100 * n / d, 1) if d else 0.0
+def save_workspace_data(data):
+    output = data.copy()
+
+    for column in ["apply_date", "follow_up_date", "last_updated"]:
+        if column in output.columns:
+            output[column] = pd.to_datetime(
+                output[column],
+                errors="coerce",
+            ).dt.strftime("%Y-%m-%d")
+            output[column] = output[column].fillna("")
+
+    output.to_csv(WORKSPACE_PATH, index=False)
+    load_data.clear()
 
 
-CHART_LAYOUT = dict(paper_bgcolor=TOKENS["background"], plot_bgcolor=TOKENS["background"],
-                     font=dict(color=TOKENS["foreground"], family=FONT_STACK))
+def style_fig(figure, height=None):
+    figure.update_layout(**CHART_LAYOUT)
+
+    if height is not None:
+        figure.update_layout(height=height)
+
+    figure.update_xaxes(
+        showgrid=True,
+        gridcolor="#EFEFED",
+        zeroline=False,
+    )
+    figure.update_yaxes(
+        showgrid=True,
+        gridcolor="#EFEFED",
+        zeroline=False,
+    )
+
+    return figure
 
 
-def style_fig(fig):
-    fig.update_layout(**CHART_LAYOUT)
-    return fig
+def send_with_retry(object_to_call, method_name, *args, retries=1, delay=2, **kwargs):
+    method = getattr(object_to_call, method_name)
+    last_error = None
 
-
-def send_with_retry(obj, method_name, *args, retries=1, delay=2, **kwargs):
-    """Retry once after a short delay on a transient 503 (server overloaded)
-    error from Gemini — a capacity issue on Google's side, not local."""
-    fn = getattr(obj, method_name)
-    last_err = None
     for attempt in range(retries + 1):
         try:
-            return fn(*args, **kwargs)
-        except Exception as e:
-            last_err = e
-            if "503" in str(e) and attempt < retries:
+            return method(*args, **kwargs)
+        except Exception as error:
+            last_error = error
+
+            if "503" in str(error) and attempt < retries:
                 time.sleep(delay)
                 continue
-            raise last_err
+
+            raise last_error
 
 
-df_all = load_data(DATA_PATH)
+if not DATA_PATH.exists():
+    st.error(
+        "Cannot find `job_applications_clean.csv`. "
+        "Make sure it is in the same folder as `app.py`."
+    )
+    st.stop()
 
-# ----------------------------- Sidebar filters -----------------------------
-st.sidebar.title("🔎 Filters")
-st.sidebar.caption("Scope: Germany job applications")
 
-min_d, max_d = df_all["apply_date"].min(), df_all["apply_date"].max()
+df_all = load_workspace_data()
+
+
+# -------------------------------------------------------------------
+# Sidebar filters
+# -------------------------------------------------------------------
+st.sidebar.title("Filters")
+st.sidebar.caption("Germany job applications")
+
+min_date = df_all["apply_date"].min()
+max_date = df_all["apply_date"].max()
+
 date_range = st.sidebar.date_input(
-    "Application date range", value=(min_d, max_d), min_value=min_d, max_value=max_d
+    "Application date range",
+    value=(min_date, max_date),
+    min_value=min_date,
+    max_value=max_date,
 )
 
 roles = sorted(df_all["role_category"].dropna().unique())
-sel_roles = st.sidebar.multiselect("Role category", roles, default=roles)
-
 sources = sorted(df_all["source"].dropna().unique())
-sel_sources = st.sidebar.multiselect("Source / channel", sources, default=sources)
 
-mask = (
-    (df_all["apply_date"] >= pd.to_datetime(date_range[0]))
-    & (df_all["apply_date"] <= pd.to_datetime(date_range[1]))
-    & (df_all["role_category"].isin(sel_roles))
-    & (df_all["source"].isin(sel_sources))
-)
-df = df_all.loc[mask].copy()
-
-
-@st.dialog("📄 Filtered data", width="large")
-def show_filtered_data():
-    st.caption(f"{len(df):,} rows match your current sidebar filters.")
-    st.dataframe(df.sort_values("apply_date", ascending=False), width="stretch")
-
-
-st.sidebar.divider()
-if st.sidebar.button("📄 View filtered data", type="secondary"):
-    show_filtered_data()
-
-st.title("📊 Job Search BI Dashboard")
-st.caption("Personal job-application tracking data — Python + Streamlit + Plotly, with a Gemini AI layer on top.")
-
-if df.empty:
-    st.warning("No data matches the current filters. Adjust filters in the sidebar.")
-    st.stop()
-
-# ----------------------------- KPI row -----------------------------
-total_apps = len(df)
-interviews = int(df["reached_interview"].sum())
-offers = int(df["got_offer"].sum())
-pending = int((df["status_clean"] == "Pending").sum())
-weeks_span = max((df["apply_date"].max() - df["apply_date"].min()).days / 7, 1)
-apps_per_week = round(total_apps / weeks_span, 1)
-
-k1, k2, k3, k4, k5 = st.columns(5)
-k1.metric("Total Applications", f"{total_apps:,}")
-k2.metric("Interview Rate", f"{pct(interviews, total_apps)}%", f"{interviews} interviews")
-k3.metric("Offers", offers)
-k4.metric("Still Pending", pending)
-k5.metric("Avg Applications / Week", apps_per_week)
-
-st.divider()
-
-# ----------------------------- Trend + Funnel -----------------------------
-c1, c2 = st.columns((2, 1))
-
-with c1:
-    st.subheader("Applications Over Time by Outcome")
-    trend = df.groupby(["apply_month", "status_clean"]).size().reset_index(name="count")
-    fig = px.bar(trend, x="apply_month", y="count", color="status_clean", barmode="stack",
-                 color_discrete_map=STATUS_COLOR_MAP,
-                 labels={"apply_month": "Month", "count": "Applications", "status_clean": "Status"})
-    fig.update_layout(legend_title_text="Status", xaxis_title=None)
-    st.plotly_chart(style_fig(fig), use_container_width=True)
-
-with c2:
-    st.subheader("Application Funnel")
-    funnel_df = pd.DataFrame({"Stage": ["Applied", "Reached Interview", "Offer"],
-                               "Count": [total_apps, interviews, offers]})
-    fig_funnel = px.funnel(funnel_df, x="Count", y="Stage", color_discrete_sequence=[TOKENS["chart-2"]])
-    st.plotly_chart(style_fig(fig_funnel), use_container_width=True)
-
-st.divider()
-
-# ----------------------------- Channel / Role effectiveness -----------------------------
-c3, c4 = st.columns(2)
-
-
-def effectiveness_table(group_col, min_n=5):
-    g = df.groupby(group_col).agg(
-        applications=("job_title", "count"), interviews=("reached_interview", "sum"), offers=("got_offer", "sum"),
-    )
-    g["interview_rate_%"] = (100 * g["interviews"] / g["applications"]).round(1)
-    g = g[g["applications"] >= min_n].sort_values("interview_rate_%", ascending=False)
-    return g.reset_index()
-
-
-src_tbl = effectiveness_table("source", min_n=3)
-role_tbl = effectiveness_table("role_category", min_n=5)
-
-with c3:
-    st.subheader("Effectiveness by Channel")
-    fig_src = px.bar(src_tbl, x="source", y="interview_rate_%", text="applications",
-                      labels={"source": "Channel", "interview_rate_%": "Interview Rate (%)"},
-                      color_discrete_sequence=[TOKENS["chart-1"]])
-    st.plotly_chart(style_fig(fig_src), use_container_width=True)
-    st.dataframe(src_tbl, width="stretch", hide_index=True)
-
-with c4:
-    st.subheader("Effectiveness by Role Category")
-    fig_role = px.bar(role_tbl, x="role_category", y="interview_rate_%", text="applications",
-                       labels={"role_category": "Role Category", "interview_rate_%": "Interview Rate (%)"},
-                       color_discrete_sequence=[TOKENS["chart-3"]])
-    st.plotly_chart(style_fig(fig_role), use_container_width=True)
-    st.dataframe(role_tbl, width="stretch", hide_index=True)
-
-st.divider()
-
-# ----------------------------- Location / Work type -----------------------------
-c5, c6 = st.columns(2)
-
-with c5:
-    st.subheader("Applications by Work Type")
-    wt = df["working_type"].value_counts().reset_index()
-    wt.columns = ["working_type", "count"]
-    fig_wt = px.pie(wt, names="working_type", values="count", hole=0.5, color_discrete_sequence=PALETTE)
-    fig_wt.update_traces(marker=dict(line=dict(color=TOKENS["background"], width=2)))
-    st.plotly_chart(style_fig(fig_wt), use_container_width=True)
-
-with c6:
-    st.subheader("Top 10 Cities Applied To")
-    top_cities = df["city"].value_counts().head(10).reset_index()
-    top_cities.columns = ["city", "count"]
-    fig_city = px.bar(top_cities, x="count", y="city", orientation="h", color_discrete_sequence=[TOKENS["chart-5"]])
-    fig_city.update_layout(yaxis={"categoryorder": "total ascending"})
-    st.plotly_chart(style_fig(fig_city), use_container_width=True)
-
-st.divider()
-
-# ----------------------------- Rule-based Insights (Layer 1 BI) -----------------------------
-st.subheader("🧭 Rule-Based Strategy Insights (BI layer)")
-st.caption("Deterministic, fully explainable — computed directly from the data with no AI involved.")
-
-insights = []
-if not src_tbl.empty:
-    best_src = src_tbl.iloc[0]
-    insights.append(f"**Best channel:** '{best_src['source']}' has the highest interview rate "
-                     f"({best_src['interview_rate_%']}%, n={int(best_src['applications'])}).")
-if not role_tbl.empty:
-    best_role = role_tbl.iloc[0]
-    insights.append(f"**Best-fit role type:** '{best_role['role_category']}' converts best "
-                     f"({best_role['interview_rate_%']}%, n={int(best_role['applications'])}).")
-if df["used_optimized_materials"].sum() >= 5:
-    opt_rate = pct(df.loc[df["used_optimized_materials"], "reached_interview"].sum(), df["used_optimized_materials"].sum())
-    base_rate = pct(df.loc[~df["used_optimized_materials"], "reached_interview"].sum(), (~df["used_optimized_materials"]).sum())
-    if opt_rate > base_rate:
-        insights.append(f"**Tailored materials work:** {opt_rate}% vs {base_rate}% interview rate without tailoring.")
-if pending / total_apps > 0.3:
-    insights.append(f"**Follow-up backlog:** {pending} applications ({pct(pending, total_apps)}%) are still Pending.")
-if not insights:
-    insights.append("Not enough data in the current filter to generate insights.")
-for i in insights:
-    st.markdown(f"- {i}")
-
-st.divider()
-
-# ----------------------------- AI Layer (Gemini via google-genai) -----------------------------
-# This is the LAST section on the page on purpose — st.chat_input is always
-# pinned to the bottom of the viewport, so keeping nothing after this
-# section makes the input box feel directly attached to the chat window.
-st.subheader("🤖 AI Layer — Gemini-Powered Analysis")
-st.caption(
-    "This section sends only aggregated statistics (never raw rows) to Google Gemini "
-    "to generate natural-language strategy advice and answer ad-hoc questions."
-)
-
-genai_sdk = None
-GEMINI_KEY = None
-try:
-    from google import genai as genai_sdk
-except Exception as e:
-    st.error(f"Failed to import google-genai: {e}")
-
-try:
-    GEMINI_KEY = st.secrets.get("GEMINI_API_KEY", None)
-except Exception as e:
-    st.error(f"Failed to read secrets: {e}")
-
-if not GEMINI_KEY or genai_sdk is None:
-    st.info(
-        "No Gemini API key found. Add `GEMINI_API_KEY = \"your-key\"` to "
-        "`.streamlit/secrets.toml` (local, containing ONLY that one line) or "
-        "to your app's Secrets on Streamlit Community Cloud to activate this section."
-    )
-else:
-    if "gemini_client" not in st.session_state:
-        st.session_state["gemini_client"] = genai_sdk.Client(api_key=GEMINI_KEY)
-    client = st.session_state["gemini_client"]
-
-    def build_context() -> str:
-        lines = [
-            f"Total applications: {total_apps}",
-            f"Interview rate: {pct(interviews, total_apps)}% ({interviews} interviews)",
-            f"Offers: {offers}",
-            f"Still pending: {pending} ({pct(pending, total_apps)}%)",
-            f"Average applications per week: {apps_per_week}",
-            "", "Interview rate by channel (min 3 applications):",
-        ]
-        for _, r in src_tbl.iterrows():
-            lines.append(f"- {r['source']}: {r['interview_rate_%']}% (n={int(r['applications'])}, offers={int(r['offers'])})")
-        lines.append("")
-        lines.append("Interview rate by role category (min 5 applications):")
-        for _, r in role_tbl.iterrows():
-            lines.append(f"- {r['role_category']}: {r['interview_rate_%']}% (n={int(r['applications'])}, offers={int(r['offers'])})")
-        return "\n".join(lines)
-
-    context_str = build_context()
-
-    section = st.segmented_control(
-        "AI section",
-        ["📝 AI Strategy Summary", "💬 Ask AI about your data"],
-        default="📝 AI Strategy Summary",
-        key="ai_section",
+with st.sidebar.expander("Role categories", expanded=False):
+    selected_roles = st.multiselect(
+        "Choose role categories",
+        options=roles,
+        default=roles,
         label_visibility="collapsed",
     )
-    if section is None:
-        section = st.session_state.get("ai_section") or "📝 AI Strategy Summary"
 
-    if section == "📝 AI Strategy Summary":
-        if st.button("Generate AI Strategy Summary", type="primary"):
-            with st.spinner("Asking Gemini..."):
-                prompt = (
-                    "You are a career strategy analyst. Based ONLY on the aggregated "
-                    "job-application statistics below, write a concise (150-200 words) "
-                    "strategy memo for the job seeker: what's working, what to stop doing, "
-                    "and 2-3 concrete next actions. Be direct and specific, referencing the "
-                    "actual numbers.\n\n" + context_str
+with st.sidebar.expander("Sources / channels", expanded=False):
+    selected_sources = st.multiselect(
+        "Choose sources",
+        options=sources,
+        default=sources,
+        label_visibility="collapsed",
+    )
+
+if len(date_range) != 2:
+    st.sidebar.warning("Please select both a start date and an end date.")
+    st.stop()
+
+filter_mask = (
+    (df_all["apply_date"] >= pd.to_datetime(date_range[0]))
+    & (df_all["apply_date"] <= pd.to_datetime(date_range[1]))
+    & (df_all["role_category"].isin(selected_roles))
+    & (df_all["source"].isin(selected_sources))
+)
+
+df = df_all.loc[filter_mask].copy()
+
+st.sidebar.divider()
+st.sidebar.caption(f"{len(df):,} applications in the current view.")
+
+
+@st.dialog("Filtered applications", width="large")
+def show_filtered_data():
+    candidate_columns = [
+        "apply_date",
+        "company",
+        "job_title",
+        "role_category",
+        "city",
+        "source",
+        "status_clean",
+        "priority",
+        "next_action",
+        "follow_up_date",
+    ]
+
+    display_columns = [
+        column
+        for column in candidate_columns
+        if column in df.columns
+    ]
+
+    st.caption(f"{len(df):,} rows match the active filters.")
+    st.dataframe(
+        df[display_columns].sort_values("apply_date", ascending=False),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+if st.sidebar.button("View filtered data", use_container_width=True):
+    show_filtered_data()
+
+
+if df.empty:
+    st.warning(
+        "No applications match the current filters. "
+        "Please adjust the filters in the sidebar."
+    )
+    st.stop()
+
+
+# -------------------------------------------------------------------
+# Derived metrics and BI tables
+# -------------------------------------------------------------------
+total_apps = len(df)
+interviews = int(df["reached_interview"].fillna(False).sum())
+offers = int(df["got_offer"].fillna(False).sum())
+pending = int((df["status_clean"] == "Pending").sum())
+interview_rate = pct(interviews, total_apps)
+
+latest_application = df["apply_date"].max()
+days_since_latest = int(
+    (pd.Timestamp.today().normalize() - latest_application.normalize()).days
+)
+
+
+def effectiveness_table(group_column, minimum_applications):
+    table = df.groupby(group_column).agg(
+        applications=("job_title", "count"),
+        interviews=("reached_interview", "sum"),
+        offers=("got_offer", "sum"),
+    )
+
+    table["interview_rate"] = (
+        100 * table["interviews"] / table["applications"]
+    ).round(1)
+
+    table = table[table["applications"] >= minimum_applications]
+
+    return table.reset_index().sort_values(
+        ["interview_rate", "applications"],
+        ascending=[False, False],
+    )
+
+
+source_table = effectiveness_table("source", minimum_applications=5)
+role_table = effectiveness_table("role_category", minimum_applications=10)
+
+today = pd.Timestamp.today().normalize()
+
+scheduled_follow_up_dates = pd.to_datetime(
+    df["follow_up_date"],
+    errors="coerce",
+)
+
+actionable_statuses = ["Pending", "Reached Interview", "Interview"]
+
+scheduled_follow_up_mask = (
+    scheduled_follow_up_dates.notna()
+    & (scheduled_follow_up_dates <= today)
+    & df["status_clean"].isin(actionable_statuses)
+)
+
+follow_up_due = int(scheduled_follow_up_mask.sum())
+
+if follow_up_due == 0:
+    pending_df = df.loc[df["status_clean"] == "Pending"].copy()
+
+    if not pending_df.empty:
+        pending_df["days_waiting"] = (
+            today - pending_df["apply_date"].dt.normalize()
+        ).dt.days
+
+        follow_up_due = int((pending_df["days_waiting"] >= 7).sum())
+
+best_source = source_table.iloc[0] if not source_table.empty else None
+best_role = role_table.iloc[0] if not role_table.empty else None
+
+
+# -------------------------------------------------------------------
+# Product header
+# -------------------------------------------------------------------
+header_left, header_right = st.columns([3, 1])
+
+with header_left:
+    st.markdown(
+        '<div class="hero-eyebrow">Personal analytics workspace</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="hero-title">Job Search Intelligence</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="hero-subtitle">'
+        "Track application progress, identify which strategies work, "
+        "and decide what to do next."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+with header_right:
+    st.markdown(
+        f'<div class="meta-line">'
+        f'Germany · {df["apply_date"].min():%d %b %Y} – '
+        f'{df["apply_date"].max():%d %b %Y}<br>'
+        f'{total_apps:,} applications in view · '
+        f'Last application: {days_since_latest} days ago'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+st.write("")
+
+metric_one, metric_two, metric_three, metric_four = st.columns(4)
+
+metric_one.metric(
+    "Total applications",
+    f"{total_apps:,}",
+    "Current filtered view",
+)
+metric_two.metric(
+    "Interview rate",
+    f"{interview_rate}%",
+    f"{interviews:,} interviews",
+)
+metric_three.metric(
+    "Active applications",
+    f"{pending:,}",
+    "Currently pending",
+)
+metric_four.metric(
+    "Offers",
+    f"{offers:,}",
+    f"{pct(offers, total_apps)}% of applications",
+)
+
+st.write("")
+
+tab_overview, tab_insights, tab_data, tab_ai = st.tabs(
+    ["Overview", "Insights", "Applications", "AI Coach"]
+)
+
+
+# -------------------------------------------------------------------
+# Overview
+# -------------------------------------------------------------------
+with tab_overview:
+    left_column, right_column = st.columns([1.05, 1])
+
+    with left_column:
+        st.markdown(
+            '<div class="section-label">Next best actions</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="section-caption">'
+            "Priorities generated from the current filtered data."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        actions = []
+
+        if follow_up_due > 0:
+            actions.append(
+                (
+                    "Complete pending follow-ups",
+                    f"{follow_up_due} application(s) need attention today or are overdue.",
                 )
-                try:
-                    response = send_with_retry(client.models, "generate_content", model=MODEL_NAME, contents=prompt)
-                    st.session_state["ai_summary"] = response.text
-                except Exception as e:
-                    st.error(f"Gemini request failed: {e}")
+            )
 
-        if "ai_summary" in st.session_state:
-            st.markdown(st.session_state["ai_summary"])
+        if best_source is not None:
+            actions.append(
+                (
+                    f"Prioritise {best_source['source']}",
+                    f"Observed interview rate: {best_source['interview_rate']}% "
+                    f"across {int(best_source['applications'])} applications.",
+                )
+            )
 
-    else:
-        if "gemini_chat" not in st.session_state:
-            st.session_state["gemini_chat"] = client.chats.create(
-                model=MODEL_NAME,
-                config={
-                    "system_instruction": (
-                        "You are a helpful career data analyst assistant for a job "
-                        "seeker. Answer questions using ONLY the aggregated statistics "
-                        "below (never invent numbers). If the data can't answer a "
-                        "question, say so honestly. Keep answers concise.\n\n" + context_str
-                    )
+        if best_role is not None:
+            actions.append(
+                (
+                    f"Focus on {best_role['role_category']}",
+                    f"Observed interview rate: {best_role['interview_rate']}% "
+                    f"across {int(best_role['applications'])} applications.",
+                )
+            )
+
+        if not actions:
+            actions.append(
+                (
+                    "Keep building your application dataset",
+                    "More applications or updated outcomes are needed to produce reliable action prompts.",
+                )
+            )
+
+        actions_html = '<div class="surface-card">'
+
+        for title, detail in actions[:3]:
+            actions_html += (
+                '<div class="action-item">'
+                '<div class="action-dot"></div>'
+                f'<div><div class="action-title">{title}</div>'
+                f'<div class="action-detail">{detail}</div></div>'
+                "</div>"
+            )
+
+        actions_html += "</div>"
+
+        st.markdown(actions_html, unsafe_allow_html=True)
+
+    with right_column:
+        st.markdown(
+            '<div class="section-label">Application pipeline</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="section-caption">'
+            "Where applications convert — and where the main drop-off occurs."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        pipeline = [
+            ("Applied", total_apps, "100.0%", TOKENS["pending"]),
+            ("Reached interview", interviews, f"{interview_rate}%", TOKENS["interview"]),
+            ("Offer", offers, f"{pct(offers, total_apps)}%", TOKENS["offer"]),
+        ]
+
+        pipeline_html = '<div class="surface-card">'
+
+        for stage, count, rate, color in pipeline:
+            width = max((count / total_apps) * 100, 1.5) if total_apps else 0
+
+            pipeline_html += (
+                '<div class="pipeline-row">'
+                f'<div class="pipeline-name">{stage}</div>'
+                '<div class="pipeline-track">'
+                f'<div class="pipeline-fill" style="width:{width}%; background:{color};"></div>'
+                "</div>"
+                f'<div class="pipeline-value">{count:,} · {rate}</div>'
+                "</div>"
+            )
+
+        pipeline_html += (
+            '<div class="insight-box">'
+            f"<strong>Main conversion gap:</strong> {total_apps - interviews:,} "
+            "applications did not reach an interview. Use the Insights tab to focus "
+            "your next applications by source and role category."
+            "</div>"
+        )
+        pipeline_html += "</div>"
+
+        st.markdown(pipeline_html, unsafe_allow_html=True)
+
+    st.write("")
+
+    st.markdown(
+        '<div class="section-label">Application activity over time</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="section-caption">'
+        "Monthly applications grouped by their current outcome."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    trend = (
+        df.groupby(["apply_month", "status_clean"])
+        .size()
+        .reset_index(name="applications")
+    )
+
+    trend_figure = px.bar(
+        trend,
+        x="apply_month",
+        y="applications",
+        color="status_clean",
+        barmode="stack",
+        color_discrete_map=STATUS_COLOR_MAP,
+        labels={
+            "apply_month": "Month",
+            "applications": "Applications",
+            "status_clean": "Current status",
+        },
+    )
+    trend_figure.update_layout(
+        legend_title_text="Status",
+        xaxis_title=None,
+        yaxis_title="Applications",
+        hovermode="x unified",
+    )
+
+    st.plotly_chart(
+        style_fig(trend_figure, height=390),
+        use_container_width=True,
+    )
+
+    overview_left, overview_right = st.columns(2)
+
+    with overview_left:
+        st.markdown(
+            '<div class="section-label">Where you apply</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="section-caption">'
+            "Application volume by work arrangement."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        work_type = df["working_type"].value_counts().reset_index()
+        work_type.columns = ["working_type", "applications"]
+
+        work_type_figure = px.pie(
+            work_type,
+            names="working_type",
+            values="applications",
+            hole=0.62,
+            color_discrete_sequence=[
+                TOKENS["primary"],
+                TOKENS["pending"],
+                TOKENS["purple"],
+                TOKENS["orange"],
+                TOKENS["no_response"],
+            ],
+        )
+        work_type_figure.update_traces(
+            textinfo="percent",
+            marker=dict(
+                line=dict(
+                    color=TOKENS["surface"],
+                    width=2,
+                )
+            ),
+        )
+        work_type_figure.update_layout(
+            showlegend=True,
+            legend_title_text=None,
+        )
+
+        st.plotly_chart(
+            style_fig(work_type_figure, height=340),
+            use_container_width=True,
+        )
+
+    with overview_right:
+        st.markdown(
+            '<div class="section-label">Top cities</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="section-caption">'
+            "Locations with the highest application volume."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        top_cities = df["city"].value_counts().head(8).reset_index()
+        top_cities.columns = ["city", "applications"]
+
+        city_figure = px.bar(
+            top_cities.sort_values("applications"),
+            x="applications",
+            y="city",
+            orientation="h",
+            text="applications",
+            color_discrete_sequence=[TOKENS["purple"]],
+            labels={
+                "applications": "Applications",
+                "city": "",
+            },
+        )
+        city_figure.update_traces(
+            textposition="outside",
+            cliponaxis=False,
+        )
+        city_figure.update_layout(
+            showlegend=False,
+            yaxis=dict(categoryorder="total ascending"),
+        )
+
+        st.plotly_chart(
+            style_fig(city_figure, height=340),
+            use_container_width=True,
+        )
+
+
+# -------------------------------------------------------------------
+# Insights
+# -------------------------------------------------------------------
+with tab_insights:
+    st.markdown(
+        '<div class="section-label">What is working</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="section-caption">'
+        "Interview conversion by application source and role category. "
+        "Groups with too few applications are excluded."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    insight_left, insight_right = st.columns(2)
+
+    with insight_left:
+        st.markdown("#### Interview rate by source")
+
+        if source_table.empty:
+            st.info("There is not enough source-level data for this analysis.")
+        else:
+            source_chart = source_table.head(7).sort_values("interview_rate")
+
+            source_figure = px.bar(
+                source_chart,
+                x="interview_rate",
+                y="source",
+                orientation="h",
+                text="interview_rate",
+                color_discrete_sequence=[TOKENS["orange"]],
+                labels={
+                    "interview_rate": "Interview rate (%)",
+                    "source": "",
+                },
+                hover_data={
+                    "applications": True,
+                    "interviews": True,
+                    "offers": True,
+                    "interview_rate": ":.1f",
                 },
             )
-        if "chat_history" not in st.session_state:
-            st.session_state["chat_history"] = []
+            source_figure.update_traces(
+                texttemplate="%{text:.1f}%",
+                textposition="outside",
+                cliponaxis=False,
+            )
+            source_figure.update_layout(showlegend=False)
 
-        col_a, col_b = st.columns([5, 1])
-        with col_b:
-            if st.button("🔄 Reset chat", type="secondary"):
-                st.session_state.pop("gemini_chat", None)
+            st.plotly_chart(
+                style_fig(source_figure, height=390),
+                use_container_width=True,
+            )
+
+            best = source_table.iloc[0]
+
+            st.markdown(
+                f'<div class="insight-box"><strong>Signal:</strong> '
+                f'<strong>{best["source"]}</strong> has the strongest observed interview rate '
+                f'({best["interview_rate"]}%, n={int(best["applications"])}). '
+                "Use sample size alongside the percentage when deciding where to invest effort."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+    with insight_right:
+        st.markdown("#### Interview rate by role category")
+
+        if role_table.empty:
+            st.info("There is not enough role-level data for this analysis.")
+        else:
+            role_chart = role_table.head(7).sort_values("interview_rate")
+
+            role_figure = px.bar(
+                role_chart,
+                x="interview_rate",
+                y="role_category",
+                orientation="h",
+                text="interview_rate",
+                color_discrete_sequence=[TOKENS["offer"]],
+                labels={
+                    "interview_rate": "Interview rate (%)",
+                    "role_category": "",
+                },
+                hover_data={
+                    "applications": True,
+                    "interviews": True,
+                    "offers": True,
+                    "interview_rate": ":.1f",
+                },
+            )
+            role_figure.update_traces(
+                texttemplate="%{text:.1f}%",
+                textposition="outside",
+                cliponaxis=False,
+            )
+            role_figure.update_layout(showlegend=False)
+
+            st.plotly_chart(
+                style_fig(role_figure, height=390),
+                use_container_width=True,
+            )
+
+            best = role_table.iloc[0]
+
+            st.markdown(
+                f'<div class="insight-box"><strong>Signal:</strong> '
+                f'<strong>{best["role_category"]}</strong> currently converts best '
+                f'({best["interview_rate"]}%, n={int(best["applications"])}). '
+                "Treat this as a direction for testing, not a guarantee."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+    st.write("")
+
+    st.markdown(
+        '<div class="section-label">Evidence-based observations</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="section-caption">'
+        "These observations are calculated directly from the filtered dataset."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    observations = []
+
+    if best_source is not None:
+        observations.append(
+            f"**Best observed source:** {best_source['source']} has a "
+            f"{best_source['interview_rate']}% interview rate across "
+            f"{int(best_source['applications'])} applications."
+        )
+
+    if best_role is not None:
+        observations.append(
+            f"**Best observed role category:** {best_role['role_category']} has a "
+            f"{best_role['interview_rate']}% interview rate across "
+            f"{int(best_role['applications'])} applications."
+        )
+
+    if "used_optimized_materials" in df.columns:
+        tailored_mask = df["used_optimized_materials"].fillna(False).astype(bool)
+
+        if int(tailored_mask.sum()) >= 5:
+            tailored_df = df.loc[tailored_mask]
+            standard_df = df.loc[~tailored_mask]
+
+            tailored_rate = pct(
+                tailored_df["reached_interview"].fillna(False).sum(),
+                len(tailored_df),
+            )
+            standard_rate = pct(
+                standard_df["reached_interview"].fillna(False).sum(),
+                len(standard_df),
+            )
+
+            observations.append(
+                f"**Tailored materials:** interview rate is {tailored_rate}% for "
+                f"applications with optimised materials versus {standard_rate}% "
+                "for applications without them."
+            )
+
+    if follow_up_due > 0:
+        observations.append(
+            f"**Follow-up backlog:** {follow_up_due} application(s) require attention "
+            "today or are overdue."
+        )
+
+    if not observations:
+        observations.append(
+            "Not enough data is available in the current view to generate observations."
+        )
+
+    for observation in observations:
+        st.markdown(f"- {observation}")
+
+
+# -------------------------------------------------------------------
+# Applications workspace
+# -------------------------------------------------------------------
+with tab_data:
+    st.markdown(
+        '<div class="section-label">Applications</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="section-caption">'
+        "Manage your pipeline, priorities, follow-ups, and notes. Changes are saved "
+        "to a separate workspace file and never overwrite the original cleaned dataset."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    search_query = st.text_input(
+        "Search applications",
+        placeholder="Search company, job title, city, role, or source",
+        key="application_search",
+    )
+
+    workspace_columns = [
+        "apply_date",
+        "company",
+        "job_title",
+        "role_category",
+        "city",
+        "working_type",
+        "source",
+        "status_clean",
+        "priority",
+        "next_action",
+        "follow_up_date",
+        "notes",
+        "cv_version",
+        "job_url",
+        "reached_interview",
+        "got_offer",
+        "used_optimized_materials",
+        "last_updated",
+    ]
+
+    available_columns = [
+        column
+        for column in workspace_columns
+        if column in df_all.columns
+    ]
+
+    editor_df = df_all[available_columns].copy()
+
+    if search_query:
+        searchable_columns = [
+            column
+            for column in [
+                "company",
+                "job_title",
+                "city",
+                "role_category",
+                "source",
+                "next_action",
+                "notes",
+            ]
+            if column in editor_df.columns
+        ]
+
+        search_mask = pd.Series(False, index=editor_df.index)
+
+        for column in searchable_columns:
+            search_mask |= editor_df[column].astype(str).str.contains(
+                search_query,
+                case=False,
+                na=False,
+            )
+
+        editor_df = editor_df.loc[search_mask].copy()
+
+    toggle_column, _ = st.columns([1, 3])
+
+    with toggle_column:
+        show_actionable_only = st.toggle(
+            "Show actionable only",
+            value=False,
+            help="Show pending or interview-stage applications only.",
+        )
+
+    if show_actionable_only:
+        editor_df = editor_df.loc[
+            editor_df["status_clean"].isin(actionable_statuses)
+        ].copy()
+
+    st.caption(
+        f"{len(editor_df):,} applications shown. Edit workflow fields directly "
+        "in the table, then click Save changes."
+    )
+
+    column_config = {
+        "apply_date": st.column_config.DateColumn(
+            "Applied",
+            format="YYYY-MM-DD",
+            disabled=True,
+        ),
+        "company": st.column_config.TextColumn(
+            "Company",
+            disabled=True,
+            width="medium",
+        ),
+        "job_title": st.column_config.TextColumn(
+            "Job title",
+            disabled=True,
+            width="medium",
+        ),
+        "role_category": st.column_config.TextColumn(
+            "Role category",
+            disabled=True,
+            width="medium",
+        ),
+        "city": st.column_config.TextColumn(
+            "City",
+            disabled=True,
+        ),
+        "working_type": st.column_config.TextColumn(
+            "Work type",
+            disabled=True,
+        ),
+        "source": st.column_config.TextColumn(
+            "Source",
+            disabled=True,
+        ),
+        "status_clean": st.column_config.SelectboxColumn(
+            "Status",
+            options=STATUS_OPTIONS,
+            required=True,
+        ),
+        "priority": st.column_config.SelectboxColumn(
+            "Priority",
+            options=["High", "Medium", "Low"],
+            required=True,
+        ),
+        "next_action": st.column_config.TextColumn(
+            "Next action",
+            width="large",
+        ),
+        "follow_up_date": st.column_config.DateColumn(
+            "Follow-up date",
+            format="YYYY-MM-DD",
+        ),
+        "notes": st.column_config.TextColumn(
+            "Notes",
+            width="large",
+        ),
+        "cv_version": st.column_config.TextColumn(
+            "CV version",
+        ),
+        "job_url": st.column_config.LinkColumn(
+            "Job URL",
+            display_text="Open job",
+        ),
+        "reached_interview": st.column_config.CheckboxColumn(
+            "Interview",
+            disabled=True,
+        ),
+        "got_offer": st.column_config.CheckboxColumn(
+            "Offer",
+            disabled=True,
+        ),
+        "used_optimized_materials": st.column_config.CheckboxColumn(
+            "Tailored CV",
+            disabled=True,
+        ),
+        "last_updated": st.column_config.DateColumn(
+            "Last updated",
+            format="YYYY-MM-DD",
+            disabled=True,
+        ),
+    }
+
+    edited_view = st.data_editor(
+        editor_df,
+        column_config=column_config,
+        hide_index=False,
+        use_container_width=True,
+        height=560,
+        key="application_workspace_editor",
+    )
+
+    st.write("")
+
+    save_column, message_column = st.columns([1, 4])
+
+    with save_column:
+        save_changes = st.button(
+            "Save changes",
+            type="primary",
+            use_container_width=True,
+        )
+
+    with message_column:
+        st.caption(
+            "Saving creates or updates `job_applications_workspace.csv`. "
+            "The original cleaned CSV remains unchanged."
+        )
+
+    if save_changes:
+        updated_all = df_all.copy()
+
+        for row_index in edited_view.index:
+            for column in edited_view.columns:
+                if column in updated_all.columns:
+                    updated_all.loc[row_index, column] = edited_view.loc[
+                        row_index,
+                        column,
+                    ]
+
+        updated_all["last_updated"] = pd.Timestamp.now().normalize()
+
+        save_workspace_data(updated_all)
+
+        st.success(
+            "Changes saved successfully. Reloading the dashboard with your updated workspace data."
+        )
+        st.rerun()
+
+    st.divider()
+    st.markdown("#### Follow-up queue")
+
+    follow_up_view = df_all.copy()
+    follow_up_view["follow_up_date"] = pd.to_datetime(
+        follow_up_view["follow_up_date"],
+        errors="coerce",
+    )
+
+    due_follow_ups = follow_up_view.loc[
+        (follow_up_view["follow_up_date"].notna())
+        & (follow_up_view["follow_up_date"] <= today)
+        & (follow_up_view["status_clean"].isin(actionable_statuses))
+    ].copy()
+
+    if due_follow_ups.empty:
+        st.info("No scheduled follow-ups are due today.")
+    else:
+        follow_up_columns = [
+            column
+            for column in [
+                "follow_up_date",
+                "company",
+                "job_title",
+                "status_clean",
+                "priority",
+                "next_action",
+                "notes",
+            ]
+            if column in due_follow_ups.columns
+        ]
+
+        st.warning(f"{len(due_follow_ups):,} follow-up task(s) are due or overdue.")
+
+        st.dataframe(
+            due_follow_ups[follow_up_columns].sort_values("follow_up_date"),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+# -------------------------------------------------------------------
+# AI Coach
+# -------------------------------------------------------------------
+with tab_ai:
+    st.markdown(
+        '<div class="section-label">AI Career Coach</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="section-caption">'
+        "Gemini receives aggregated statistics only, not raw application-level records. "
+        "Use it to turn the current filtered view into practical next steps."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    genai_sdk = None
+    gemini_key = None
+
+    try:
+        from google import genai as genai_sdk
+    except Exception as error:
+        st.error(f"Unable to import google-genai: {error}")
+
+    try:
+        gemini_key = st.secrets.get("GEMINI_API_KEY", None)
+    except Exception as error:
+        st.error(f"Unable to read Streamlit secrets: {error}")
+
+    if not gemini_key or genai_sdk is None:
+        st.info(
+            "AI Coach is not configured yet. Add "
+            '`GEMINI_API_KEY = "your-key"` to `.streamlit/secrets.toml` locally, '
+            "or configure it in Streamlit Community Cloud Secrets."
+        )
+    else:
+        if "gemini_client" not in st.session_state:
+            st.session_state["gemini_client"] = genai_sdk.Client(
+                api_key=gemini_key
+            )
+
+        client = st.session_state["gemini_client"]
+
+        def build_ai_context():
+            lines = [
+                "CURRENT FILTERED JOB-SEARCH DATA",
+                f"Total applications: {total_apps}",
+                f"Interview rate: {interview_rate}% ({interviews} interviews)",
+                f"Offers: {offers}",
+                f"Pending applications: {pending}",
+                f"Follow-ups due: {follow_up_due}",
+                "",
+                "Interview rate by source (minimum 5 applications):",
+            ]
+
+            for _, row in source_table.iterrows():
+                lines.append(
+                    f"- {row['source']}: {row['interview_rate']}% "
+                    f"(applications={int(row['applications'])}, "
+                    f"interviews={int(row['interviews'])}, "
+                    f"offers={int(row['offers'])})"
+                )
+
+            lines.append("")
+            lines.append(
+                "Interview rate by role category (minimum 10 applications):"
+            )
+
+            for _, row in role_table.iterrows():
+                lines.append(
+                    f"- {row['role_category']}: {row['interview_rate']}% "
+                    f"(applications={int(row['applications'])}, "
+                    f"interviews={int(row['interviews'])}, "
+                    f"offers={int(row['offers'])})"
+                )
+
+            return "\n".join(lines)
+
+        context_string = build_ai_context()
+
+        ai_mode = st.radio(
+            "AI mode",
+            ["Strategy summary", "Ask about your data"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+
+        if ai_mode == "Strategy summary":
+            st.markdown(
+                '<div class="surface-card">'
+                "<strong>What you will receive</strong><br>"
+                f'<span style="color:{TOKENS["muted_foreground"]}; font-size:0.88rem;">'
+                "A concise strategy memo based only on the aggregate metrics "
+                "currently visible in the dashboard."
+                "</span></div>",
+                unsafe_allow_html=True,
+            )
+
+            st.write("")
+
+            if st.button("Generate strategy summary", type="primary"):
+                prompt = (
+                    "You are a career strategy analyst. Use ONLY the aggregate "
+                    "job-search statistics below. Write a 150–200 word memo in English "
+                    "with exactly three sections: What the data shows, What to change, "
+                    "and Next actions. Reference actual numbers, acknowledge limited "
+                    "sample sizes, and do not invent data.\n\n"
+                    + context_string
+                )
+
+                with st.spinner("Analysing your current view..."):
+                    try:
+                        response = send_with_retry(
+                            client.models,
+                            "generate_content",
+                            model=MODEL_NAME,
+                            contents=prompt,
+                        )
+                        st.session_state["ai_summary"] = response.text
+                    except Exception as error:
+                        st.error(f"Gemini request failed: {error}")
+
+            if "ai_summary" in st.session_state:
+                st.markdown("#### Strategy memo")
+                st.markdown(st.session_state["ai_summary"])
+
+        else:
+            chat_context_key = (
+                f"{total_apps}-{interviews}-{offers}-{pending}-{follow_up_due}"
+            )
+
+            if (
+                "gemini_chat" not in st.session_state
+                or st.session_state.get("chat_context_key") != chat_context_key
+            ):
+                st.session_state["gemini_chat"] = client.chats.create(
+                    model=MODEL_NAME,
+                    config={
+                        "system_instruction": (
+                            "You are a concise, evidence-based career data analyst. "
+                            "Answer using ONLY the aggregate statistics below. "
+                            "Never invent personal details or numbers. If the data cannot "
+                            "answer the question, say so. Separate observations from "
+                            "recommendations.\n\n"
+                            + context_string
+                        )
+                    },
+                )
+                st.session_state["chat_context_key"] = chat_context_key
                 st.session_state["chat_history"] = []
+
+            if "chat_history" not in st.session_state:
+                st.session_state["chat_history"] = []
+
+            reset_column, _ = st.columns([1, 5])
+
+            with reset_column:
+                if st.button("Reset chat"):
+                    st.session_state.pop("gemini_chat", None)
+                    st.session_state.pop("chat_context_key", None)
+                    st.session_state["chat_history"] = []
+                    st.rerun()
+
+            chat_container = st.container(height=420, border=True)
+
+            with chat_container:
+                if not st.session_state["chat_history"]:
+                    st.caption(
+                        'Try: "Which channel should I prioritise next month?" or '
+                        '"What does my interview rate suggest I should change?"'
+                    )
+
+                for role, message in st.session_state["chat_history"]:
+                    with st.chat_message(role):
+                        st.markdown(message)
+
+            question = st.chat_input(
+                "Ask about the current filtered data..."
+            )
+
+            if question:
+                st.session_state["chat_history"].append(("user", question))
+
+                with st.spinner("Analysing..."):
+                    try:
+                        response = send_with_retry(
+                            st.session_state["gemini_chat"],
+                            "send_message",
+                            question,
+                        )
+                        answer = response.text
+                    except Exception as error:
+                        answer = f"Gemini request failed: {error}"
+
+                st.session_state["chat_history"].append(("assistant", answer))
                 st.rerun()
-
-        st.markdown('<div class="chat-window">', unsafe_allow_html=True)
-        chat_box = st.container(height=430, border=True)
-        with chat_box:
-            if not st.session_state["chat_history"]:
-                st.caption("Ask a question below to start the conversation — e.g. "
-                           "\"Which channel should I focus on next month?\"")
-            for role, msg in st.session_state["chat_history"]:
-                with st.chat_message(role):
-                    st.markdown(msg)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        user_q = st.chat_input("Type your message...")
-        if user_q:
-            st.session_state["chat_history"].append(("user", user_q))
-            with st.spinner("Thinking..."):
-                try:
-                    response = send_with_retry(st.session_state["gemini_chat"], "send_message", user_q)
-                    answer = response.text
-                except Exception as e:
-                    answer = f"Gemini request failed: {e}"
-            st.session_state["chat_history"].append(("assistant", answer))
-            st.rerun()

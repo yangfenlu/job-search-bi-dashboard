@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .DS_Store
 .streamlit/secrets.toml
+job_applications_workspace.csv
+app_backup.py
